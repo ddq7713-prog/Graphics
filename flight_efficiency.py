@@ -489,6 +489,32 @@ def main():
     save(fig, "Payload fraction.png")
 
 
+    # Drag against altitude: where in the climb the air pushes back
+    # hardest. Drag is ½ρv²·Cd·A: low down the air is thick but the rocket
+    # slow, high up it's fast but the air thin, so each line bulges to a
+    # peak in between (max drag, close to max-Q). Altitude across, drag up
+    # the side, so the peak stands up as a hump. The ascent
+    # only, up to 100 km (above that there's next to no air); a ring marks
+    # each flight's peak. Lines break at data gaps (broken()).
+    fig, (ax,) = figure("Drag vs altitude",
+                        "ascent through the atmosphere; the ring marks each flight's peak drag")
+    for color, (payload, rows, reached) in flights:
+        keep = [r for r in rows if r["ascent"] and r["height"] <= 100_000]
+        if not keep:
+            continue
+        ax.plot(*broken(keep, lambda r: r["height"] / 1000, lambda r: r["drag"] / 1000), color=color, linewidth=2,
+                label=label(payload, reached), solid_capstyle="round")
+        top = max(keep, key=lambda r: r["drag"])
+        ax.plot(top["height"] / 1000, top["drag"] / 1000, "o", markersize=8, color=color,
+                markeredgecolor=SURFACE, markeredgewidth=2, zorder=3)
+    ax.set_xlabel("Altitude (km)", color=INK_2)
+    ax.set_ylabel("Drag (kN)", color=INK_2)
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0)
+    legend(ax, loc="upper right")
+    save(fig, "Drag vs altitude.png")
+
+
 def run():
     """Draws every rocket in ROCKETS that has flight data."""
     global ROCKET, DATA, OUT
