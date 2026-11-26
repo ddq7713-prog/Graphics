@@ -65,6 +65,23 @@ HERE = Path(__file__).resolve().parent
 ROCKETS = [
     dict(folder="Saturn 5 data", name="Saturn V", first="S-IC (F-1 engines)", vacuum_isp=304.8, engine="F-1"),
     dict(folder="Starship data", name="Starship", first="Super Heavy (Raptor 2 engines)", vacuum_isp=347.0, engine="Raptor 2"),
+    dict(folder="Falcon Heavy data", name="Falcon Heavy", first="Three cores (27 Merlin 1D)", vacuum_isp=311.0, engine="Merlin 1D"),
+    # Atlas V 431 and Vulcan: the first stage's Isp here mixes the liquid
+    # engine with the solid boosters (both burn from the recorded fuel).
+    dict(folder="Atlas V 431 data", name="Atlas V 431", first="Booster (RD-180) + 3 solids", vacuum_isp=339.0, engine="RD-180"),
+    dict(folder="Vulcan Centaur data", name="Vulcan Centaur", first="Booster (2 BE-4) + 2 solids", vacuum_isp=340.0, engine="BE-4"),
+    dict(folder="Delta IV Heavy data", name="Delta IV Heavy", first="Three cores (RS-68A)", vacuum_isp=412.0, engine="RS-68A"),
+    dict(folder="Long March 8A data", name="Long March 8A", first="Core + boosters (YF-100)", vacuum_isp=335.0, engine="YF-100"),
+    dict(folder="Electron data", name="Electron", first="First stage (9 Rutherford)", vacuum_isp=333.0, engine="Rutherford"),
+    dict(folder="Saturn IB data", name="Saturn IB", first="S-IB (8 H-1 engines)", vacuum_isp=296.0, engine="H-1"),
+    dict(folder="Falcon 9 data", name="Falcon 9", first="Booster (9 Merlin 1D)", vacuum_isp=311.0, engine="Merlin 1D"),
+    dict(folder="Vostok data", name="Vostok", first="Core + 4 strap-ons (RD-107/108)", vacuum_isp=313.0, engine="RD-107"),
+    # Shuttle, SLS and Ariane 5: the first-stage Isp mixes the liquid core
+    # with the solid boosters (both burn from the recorded fuel).
+    dict(folder="Space Shuttle data", name="Space Shuttle", first="SRBs + External Tank (RS-25)", vacuum_isp=452.0, engine="RS-25"),
+    dict(folder="SLS Block 1 data", name="SLS Block 1", first="Core stage (RS-25) + 2 solids", vacuum_isp=452.0, engine="RS-25"),
+    dict(folder="Ariane 5 ECA data", name="Ariane 5 ECA", first="EPC (Vulcain 2) + 2 solids", vacuum_isp=431.0, engine="Vulcain 2"),
+    dict(folder="Atlas V 401 data", name="Atlas V 401", first="Common Core Booster (RD-180)", vacuum_isp=339.0, engine="RD-180"),
 ]
 # Set by run() for the rocket being drawn.
 ROCKET = ROCKETS[0]
@@ -181,8 +198,12 @@ def analyse(path):
     for r in rows:
         r["ascent"] = r["time"] <= end
         r["tw"] = r["a_T"] / r["g"]           # thrust-to-weight: thrust / weight
+    # Reached orbit: every flight here targets a 1,000 km orbit, so it made
+    # it if it ended above 500 km and near its highest point. (A flight that
+    # ran out of propellant can stop recording while still climbing to a
+    # ~200 km peak - ending near its top - so the height floor matters.)
     top = max(r["height"] for r in rows)
-    reached = rows[-1]["height"] > 0.5 * top
+    reached = rows[-1]["height"] > max(0.9 * top, 500_000)
     return payload, rows, reached
 
 
@@ -255,7 +276,9 @@ def save(fig, name):
 
 
 def label(payload, reached):
-    return f"{payload:.0f} t" + ("" if reached else " (did not reach orbit)")
+    """'50 t', '21.3 t', '0.1 t' - rounded to 0.1 t, with no trailing '.0'
+    (the :g format drops it), so small payloads (Electron's) still show."""
+    return f"{round(payload, 1):g} t" + ("" if reached else " (missed the 1,000 km orbit)")
 
 
 def legend(ax, **kw):
@@ -300,7 +323,7 @@ def main():
 
     for _, (payload, rows, reached) in flights:
         e = rows[-1]
-        print(f"{payload:5.0f} t: ideal Δv {e['dv_ideal']:6.0f}, gravity loss {e['loss_grav']:5.0f}, steering {e['loss_steer']:5.0f}, "
+        print(f"{payload:7.1f} t: ideal Δv {e['dv_ideal']:6.0f}, gravity loss {e['loss_grav']:5.0f}, steering {e['loss_steer']:5.0f}, "
               f"drag {e['loss_drag']:4.0f}, burned {e['burned_t']:7.1f} t, left {e['fuel']/1000:6.1f} t, orbit: {reached}")
 
     # 1. Speed vs propellant burned: what each tonne of propellant buys.
@@ -399,18 +422,19 @@ def main():
     # 9. The payload trade-off: propellant still in the tanks at the end
     # of the flight, against the payload carried.
     fig, (ax,) = figure("Propellant left vs payload",
-                        "at the end of each flight (1,000 km orbit); the flight that ran dry did not reach orbit")
+                        "at the end of each flight (1,000 km orbit); flights that missed it are labelled")
     for color, (payload, rows, reached) in flights:
         left = rows[-1]["fuel"] / 1000
         ax.plot(payload, left, "o", markersize=9, color=color, markeredgecolor=SURFACE, markeredgewidth=2, zorder=3,
                 label=label(payload, reached))
-        ax.annotate(f"{left:,.1f} t", (payload, left), textcoords="offset points", xytext=(0, 10), ha="center",
+        ax.annotate(f"{left:,.{2 if left < 10 else 1}f} t", (payload, left), textcoords="offset points", xytext=(0, 10), ha="center",
                     fontsize=9, color=INK)
     ax.plot([f[0] for _, f in flights], [f[1][-1]["fuel"] / 1000 for _, f in flights], color=INK_2, linewidth=1,
             linestyle=":", zorder=1)
     ax.set_xlabel("Payload (t)", color=INK_2)
     ax.set_ylabel("Propellant left (t)", color=INK_2)
-    ax.set_ylim(0, max(f[1][-1]["fuel"] for _, f in flights) / 1000 * 1.2)
+    # (A floor of 0.01 t keeps the axis valid if every flight ran dry.)
+    ax.set_ylim(0, max(max(f[1][-1]["fuel"] for _, f in flights) / 1000 * 1.2, .01))
     legend(ax)
     save(fig, "Propellant left vs payload.png")
 
@@ -454,7 +478,7 @@ def main():
     # Payload fraction: payload as a share of the liftoff mass - the
     # headline efficiency number of a launcher.
     fig, (ax,) = figure("Payload fraction",
-                        "payload / liftoff mass; hatched = did not reach orbit")
+                        "payload / liftoff mass; hatched = missed the 1,000 km orbit")
     for i, (color, (payload, rows, reached)) in enumerate(flights):
         frac = 100 * payload * 1000 / rows[0]["mass"]
         ax.bar(i, frac, color=color, width=0.6, edgecolor=SURFACE, linewidth=2, hatch=None if reached else "//")
