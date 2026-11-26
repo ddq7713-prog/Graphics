@@ -1,9 +1,10 @@
-"""Flight-efficiency analysis of Saturn V flights from the flight-recorder CSVs.
+"""Flight-efficiency analysis of rocket flights from the flight-recorder CSVs.
 
 Run:  .venv/bin/python flight_efficiency.py
-Reads every "Saturn V - <payload> t payload (...).csv" in
-"CSV data/Saturn 5 data/Flight data" and writes the graphs to
-"CSV data/Saturn 5 data/Flight efficiency".
+For every rocket in ROCKETS it reads each "<rocket> - <payload> t payload
+(...).csv" in "CSV data/<folder>/Flight data" and writes the graphs to
+"CSV data/<folder>/Flight efficiency", every flight of that rocket on the
+same graphs so the payloads can be compared.
 
 What is computed and how (the CSV has no thrust and no velocity direction,
 so both are rebuilt from what it does record):
@@ -33,6 +34,20 @@ so both are rebuilt from what it does record):
     energy per kilogram. It counts height and speed together, so it shows
     how much "orbit" each tonne of propellant bought even while the rocket
     trades speed for height on a coast.
+  * Specific impulse Isp = T / (ṁ g0) (s): how much thrust each kg/s of
+    propellant gives - the engine's own efficiency. ṁ is the drop in fuel
+    per second from the neighbouring rows (rows where the flow changes -
+    an engine cutting off, staging - are skipped), and T = a_T*m. As a
+    check, the Saturn V's J-2 upper stages come out at 421 s - the game's
+    exact value - in every flight.
+  * Propulsive efficiency η = 2(v/c) / (1 + (v/c)²), c = Isp*g0 the
+    exhaust speed: the share of the exhaust jet's energy that ends up in
+    the rocket rather than left behind in the exhaust. It is 100 % only
+    when the rocket moves exactly as fast as its exhaust (then the
+    exhaust is left at rest); a slow rocket wastes most of it.
+  * Graph lines are broken (not joined) across gaps of more than 5 s in
+    the data - warp jumps - so no straight segment is drawn where nothing
+    was recorded.
 """
 from pathlib import Path
 import math
@@ -44,14 +59,22 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker
 
 HERE = Path(__file__).resolve().parent
-SATURN = HERE / "CSV data" / "Saturn 5 data"
-DATA = SATURN / "Flight data"
-OUT = SATURN / "Flight efficiency"
+# One entry per rocket: its folder under "CSV data", the name its CSVs
+# start with, and its first stage (name, engines, their vacuum Isp from
+# EnginePerformance.cs) for the specific-impulse graph.
+ROCKETS = [
+    dict(folder="Saturn 5 data", name="Saturn V", first="S-IC (F-1 engines)", vacuum_isp=304.8, engine="F-1"),
+    dict(folder="Starship data", name="Starship", first="Super Heavy (Raptor 2 engines)", vacuum_isp=347.0, engine="Raptor 2"),
+]
+# Set by run() for the rocket being drawn.
+ROCKET = ROCKETS[0]
+DATA = OUT = None
 
 G0 = 9.80665
 GM = 6.674e-11 * 5.9722e24                 # as in PlanetBody: G * Earth's mass
 R = 6_378_100.0                            # Earth's radius in the game, m
 OMEGA = 7.2921e-5                          # Earth's rotation rate, rad/s
+LATITUDE = math.radians(-3.2)              # launch site (PlanetScene: Rocket.launchLatitudeDegrees)
 POWERED = 0.5                              # a_T above this (m/s²) = engines burning
 
 # Colours: reference data-viz palette, light theme. Each payload keeps a
@@ -66,13 +89,19 @@ def read(path):
     the 'staged' flag on the next data row."""
     lines = path.read_text().splitlines()
     names = lines[0].split(",")
-    rows, gap = [], False
+    rows, gap, stage = [], False, 0
+    # Stage number: counted from the mass, not the blank lines - the
+    # recorder writes the blank lines a row or two after the stage has
+    # actually gone, while the mass drops (by more than 5 %, far more than
+    # one 3 s step of burning) in the very row it separates.
     for line in lines[1:]:
         if not line.strip():
             gap = True
             continue
         row = dict(zip(names, map(float, line.split(","))))
         row["staged"] = gap and bool(rows)
+        stage += bool(rows) and row["mass"] < 0.95 * rows[-1]["mass"]
+        row["stage"] = stage                 # 0 = first stage, 1 = second, ...
         gap = False
         rows.append(row)
     return rows
@@ -95,23 +124,37 @@ def analyse(path):
         r["burned_t"] = burned / 1000
     for i, r in enumerate(rows):
         m = r["mass"]
-        # The recorder's velocity is relative to the rotating Earth, so the
-        # felt acceleration picks up the Coriolis term 2Ωv (~0.11 g in orbit
-        # even with the engines off). It is nearly perpendicular to thrust,
-        # so the magnitudes add like the sides of a right triangle: the
-        # thrust part = sqrt((G g0)² - (2Ωv)²).
-        felt = math.sqrt(max(0.0, (r["G-force"] * G0) ** 2 - (2 * OMEGA * r["velocity"]) ** 2))
-        r["a_T"] = felt + r["drag"] / m if felt > 0 else 0.0
         # dh/dt by central difference (one-sided at the ends).
         a, b = rows[max(i - 1, 0)], rows[min(i + 1, len(rows) - 1)]
         dt = b["time"] - a["time"]
         vz = (b["height"] - a["height"]) / dt if dt > 0 else 0.0
         r["sin_gamma"] = max(-1.0, min(1.0, vz / r["velocity"])) if r["velocity"] > 1 else 1.0
+        r["a_T"] = thrust_acceleration(r) if r["G-force"] > 0 else 0.0
         r["g"] = GM / (R + r["height"]) ** 2
         # Angle of attack: rocket axis from vertical (tilt) minus velocity
         # from vertical (90° - γ). Negative = nose above the velocity.
         r["aoa"] = r["tilt"] - (90 - math.degrees(math.asin(r["sin_gamma"])))
         r["energy_MJ"] = (r["velocity"] ** 2 / 2 - GM / (R + r["height"])) / 1e6
+    # Propellant flow and specific impulse. ṁ comes from the two one-sided
+    # fuel drops around each row and is kept only where both sides agree
+    # within 3 % (a steady burn: no engine cutting off, no staging between).
+    # Isp = a_T*m / (ṁ g0). In the air it rises with height as the air
+    # pressure on the nozzles falls; in vacuum it is the engine's constant.
+    for i, r in enumerate(rows):
+        r["isp"] = r["eta"] = None
+        if 0 < i < len(rows) - 1 and r["a_T"] > POWERED:
+            a, b = rows[i - 1], rows[i + 1]
+            d1, d2 = r["time"] - a["time"], b["time"] - r["time"]
+            if r["staged"] or b["staged"] or not (0 < d1 < 5 and 0 < d2 < 5):
+                continue
+            f1, f2 = (a["fuel"] - r["fuel"]) / d1, (r["fuel"] - b["fuel"]) / d2
+            if not (f1 > 0 and f2 > 0 and abs(f1 - f2) < 0.03 * max(f1, f2)):
+                continue
+            mdot = (f1 + f2) / 2
+            r["isp"] = r["a_T"] * r["mass"] / (mdot * G0)
+            # Propulsive efficiency with the exhaust speed c = Isp*g0.
+            k = r["velocity"] / (r["isp"] * G0)
+            r["eta"] = 100 * 2 * k / (1 + k * k)
     # Trapezoid-rule integrals: each interval adds the mean of the
     # integrand at its two ends times the interval's length.
     ideal = grav = drag = steer = 0.0
@@ -143,10 +186,42 @@ def analyse(path):
     return payload, rows, reached
 
 
+def thrust_acceleration(r):
+    """Thrust per unit mass (m/s²) from the recorded G-force.
+
+    The recorder measures acceleration relative to the rotating Earth, so
+    its felt acceleration is the thrust and drag plus the two fictitious
+    terms of a rotating frame:
+        felt = a_T·n + drag + (-2Ω×v) + (-Ω×(Ω×r)).
+    Everything but a_T is known, in local east / north / up axes:
+      * n, the thrust direction = the rocket's axis: the flights go due
+        east (the autopilot's ChoosePlane), so n = (sin tilt, 0, cos tilt).
+      * drag = D/m against the velocity v = v(cos γ, 0, sin γ).
+      * Ω = Ω(0, cos φ, sin φ) at the launch latitude φ; -2Ω×v is then
+        2Ω(-cos φ·v_up, -sin φ·v_east, cos φ·v_east) - mostly straight
+        up (~0.11 g in orbit) - and the centrifugal term is Ω²r cos²φ up.
+    Calling the known part B: |a_T·n + B| = G·g0, a quadratic in a_T,
+        a_T² + 2 a_T (n·B) + |B|² - (G g0)² = 0,
+    whose positive root is a_T = -(n·B) + sqrt((n·B)² - |B|² + (G g0)²).
+    (An earlier version assumed B ⟂ n; with the nose well above the
+    velocity that overstated thrust by up to 15 %.)"""
+    v, cg = r["velocity"], math.sqrt(max(0.0, 1 - r["sin_gamma"] ** 2))
+    ve, vu = v * cg, v * r["sin_gamma"]
+    d = r["drag"] / r["mass"]
+    cphi, sphi = math.cos(LATITUDE), math.sin(LATITUDE)
+    bx = -2 * OMEGA * cphi * vu - d * cg
+    by = -2 * OMEGA * sphi * ve
+    bz = 2 * OMEGA * cphi * ve + OMEGA ** 2 * (R + r["height"]) * cphi ** 2 - d * r["sin_gamma"]
+    t = math.radians(r["tilt"])
+    nb = bx * math.sin(t) + bz * math.cos(t)
+    disc = nb * nb - (bx * bx + by * by + bz * bz) + (r["G-force"] * G0) ** 2
+    return max(0.0, -nb + math.sqrt(max(0.0, disc)))
+
+
 def load():
     """All flights sorted by payload, each paired with its fixed colour:
     [(colour, (payload, rows, reached)), ...]."""
-    flights = sorted((analyse(p) for p in DATA.glob("Saturn V - * t payload*.csv")), key=lambda f: f[0])
+    flights = sorted((analyse(p) for p in DATA.glob(f"{ROCKET['name']} - * t payload*.csv")), key=lambda f: f[0])
     return [(SLOTS[i % len(SLOTS)], f) for i, f in enumerate(flights)]
 
 
@@ -167,7 +242,7 @@ def figure(title, subtitle, n=1, width=10):
     fig.patch.set_facecolor(SURFACE)
     for ax in axes[0]:
         style(ax)
-    fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=13, y=0.985)
+    fig.suptitle(f"{ROCKET['name']}: {title}", x=0.01, ha="left", color=INK, fontsize=13, y=0.985)
     fig.text(0.01, 0.925, subtitle, ha="left", color=INK_2, fontsize=9)
     return fig, axes[0]
 
@@ -192,8 +267,24 @@ def lines(ax, flights, x, y, xs=1.0, ys=1.0, until=None):
     legend). until=None - ascent only (the ascent flag), else everything
     up to that time."""
     for color, (payload, rows, reached) in flights:
-        pts = [(r[x] * xs, r[y] * ys) for r in rows if (r["ascent"] if until is None else r["time"] <= until)]
-        ax.plot(*zip(*pts), color=color, linewidth=2, label=label(payload, reached), solid_capstyle="round")
+        keep = [r for r in rows if (r["ascent"] if until is None else r["time"] <= until) and r[y] is not None]
+        xs_, ys_ = broken(keep, lambda r: r[x] * xs, lambda r: r[y] * ys)
+        ax.plot(xs_, ys_, color=color, linewidth=2, label=label(payload, reached), solid_capstyle="round")
+
+
+def broken(rows, fx, fy, gap=5.0):
+    """x and y lists for plotting, with a NaN inserted wherever two kept
+    rows are more than 'gap' seconds apart. Matplotlib does not draw a
+    segment to or from a NaN, so the line stops at the last recorded point
+    and starts again at the next one instead of bridging the gap."""
+    xs, ys = [], []
+    for i, r in enumerate(rows):
+        if i and r["time"] - rows[i - 1]["time"] > gap:
+            xs.append(math.nan)
+            ys.append(math.nan)
+        xs.append(fx(r))
+        ys.append(fy(r))
+    return xs, ys
 
 
 def main():
@@ -275,35 +366,14 @@ def main():
     legend(ax)
     save(fig, "Thrust-to-weight.png")
 
-    # 5. Trajectory in speed-height axes: how quickly the rocket leaves the
-    # thick air and how much horizontal speed it builds.
-    fig, (ax,) = figure("Height vs speed", "ascent to parking orbit")
-    lines(ax, flights, "velocity", "height", ys=1 / 1000)
-    ax.set_xlabel("Speed relative to the surface (m/s)", color=INK_2)
-    ax.set_ylabel("Height (km)", color=INK_2)
-    legend(ax)
-    save(fig, "Height vs speed.png")
-
-
-    # 6. Height over the whole flight, all payloads on one graph.
-    fig, (ax,) = figure("Height vs time", "whole flight: ascent to a 200 km parking orbit, then the transfer up to 1,000 km")
-    for color, (payload, rows, reached) in flights:
-        ax.plot([r["time"] / 60 for r in rows], [r["height"] / 1000 for r in rows], color=color, linewidth=2,
-                label=label(payload, reached), solid_capstyle="round")
-    ax.set_xlabel("Time since liftoff (min)", color=INK_2)
-    ax.set_ylabel("Height (km)", color=INK_2)
-    ax.set_xlim(0)
-    ax.set_ylim(0)
-    legend(ax)
-    save(fig, "Height vs time.png")
-
     # 7. Angle of attack: how far the thrust points away from the velocity.
     # Every degree costs a_T*(1 - cos α) of speed (the steering loss).
     fig, (ax,) = figure("Angle between thrust and velocity",
                         "ascent while the engines burn; negative = nose above the velocity (thrusting partly upward)")
     for color, (payload, rows, reached) in flights:
-        pts = [(r["time"] / 60, r["aoa"]) for r in rows if r["ascent"] and r["a_T"] > POWERED]
-        ax.plot(*zip(*pts), color=color, linewidth=2, label=label(payload, reached))
+        keep = [r for r in rows if r["ascent"] and r["a_T"] > POWERED]
+        ax.plot(*broken(keep, lambda r: r["time"] / 60, lambda r: r["aoa"]), color=color, linewidth=2,
+                label=label(payload, reached))
     ax.axhline(0, color=INK_2, linewidth=1, linestyle=":")
     ax.set_xlabel("Time since liftoff (min)", color=INK_2)
     ax.set_ylabel("Angle of attack (°)", color=INK_2)
@@ -316,7 +386,7 @@ def main():
     fig, (ax,) = figure("Orbital energy vs propellant burned",
                         "whole flight; specific orbital energy = v²/2 - GM/r (speed relative to the surface)")
     for color, (payload, rows, reached) in flights:
-        ax.plot([r["burned_t"] for r in rows], [r["energy_MJ"] for r in rows], color=color, linewidth=2,
+        ax.plot(*broken(rows, lambda r: r["burned_t"], lambda r: r["energy_MJ"]), color=color, linewidth=2,
                 label=label(payload, reached))
     circ = -GM / (2 * (R + 200e3)) / 1e6
     ax.axhline(circ, color=INK_2, linewidth=1, linestyle=":")
@@ -344,31 +414,68 @@ def main():
     legend(ax)
     save(fig, "Propellant left vs payload.png")
 
-    # 10. Mass over time: the stack getting lighter, the steps are stages
-    # dropping. How fast the mass falls is what raises thrust-to-weight.
-    fig, (ax,) = figure("Vehicle mass vs time", f"ascent, first {window/60:.0f} min; each step down is a stage dropped")
-    lines(ax, flights, "time", "mass", xs=1 / 60, ys=1 / 1000, until=window)
-    ax.set_xlabel("Time since liftoff (min)", color=INK_2)
-    ax.set_ylabel("Mass (t)", color=INK_2)
-    # Log scale: equal steps mean equal mass ratios, and the mass ratio is
-    # what the rocket equation turns into speed. Ticks written as plain tonnes.
-    ax.set_yscale("log")
-    ax.set_yticks([100, 200, 300, 500, 1000, 2000, 3000])
-    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    legend(ax)
-    save(fig, "Vehicle mass vs time.png")
 
-    # 11. Drag by height: where the air costs most (max drag around max-Q).
-    fig, (ax,) = figure("Drag force vs height", "ascent through the atmosphere, first 80 km")
+    # Engine efficiency in the air: the first stage's specific impulse by
+    # height. At the pad the air pushes back on the nozzle exit and steals
+    # thrust; the higher the rocket, the closer it gets to the vacuum value.
+    # (The upper stages fly in vacuum at their engines' fixed value.) The
+    # engine does not care about payload, so the lines lie on top of each other.
+    fig, (ax,) = figure("First-stage specific impulse vs height",
+                        f"{ROCKET['first']}, steady burn; how efficient the engines are as the air thins")
     for color, (payload, rows, reached) in flights:
-        pts = [(r["drag"] / 1000, r["height"] / 1000) for r in rows if r["ascent"] and r["height"] < 80e3]
-        ax.plot(*zip(*pts), color=color, linewidth=2, label=label(payload, reached))
-    ax.set_xlabel("Drag (kN)", color=INK_2)
-    ax.set_ylabel("Height (km)", color=INK_2)
+        keep = [r for r in rows if r["isp"] is not None and r["stage"] == 0]
+        # Drop the few rows next to the centre-engine cut-off, where the
+        # attitude snaps and the thrust estimate jumps (more than 1 s off
+        # the median of their neighbours), then break the line there.
+        keep = [r for i, r in enumerate(keep)
+                if abs(r["isp"] - sorted(x["isp"] for x in keep[max(0, i - 3):i + 4])[len(keep[max(0, i - 3):i + 4]) // 2]) < 1]
+        ax.plot(*broken(keep, lambda r: r["height"] / 1000, lambda r: r["isp"]), color=color, linewidth=2,
+                label=label(payload, reached))
+    vac = ROCKET["vacuum_isp"]
+    ax.axhline(vac, color=INK_2, linewidth=1, linestyle=":")
+    ax.text(0, vac, f" {ROCKET['engine']} vacuum value, {vac} s", color=INK_2, fontsize=8, va="bottom")
+    ax.set_xlabel("Height (km)", color=INK_2)
+    ax.set_ylabel("Specific impulse (s)", color=INK_2)
+    legend(ax, loc="lower right")
+    save(fig, "First-stage specific impulse.png")
+
+    # Propulsive efficiency: how much of the exhaust's energy the rocket
+    # keeps. Low at liftoff (the rocket is slow, the exhaust carries the
+    # energy away), climbing as the speed approaches the exhaust speed.
+    fig, (ax,) = figure("Propulsive efficiency",
+                        "ascent, steady burns only; share of the exhaust jet's energy that goes into the rocket")
+    lines(ax, flights, "time", "eta", xs=1 / 60, until=window)
+    ax.set_xlabel("Time since liftoff (min)", color=INK_2)
+    ax.set_ylabel("Propulsive efficiency (%)", color=INK_2)
+    ax.set_ylim(0, 105)
     legend(ax)
-    save(fig, "Drag vs height.png")
+    save(fig, "Propulsive efficiency.png")
+
+    # Payload fraction: payload as a share of the liftoff mass - the
+    # headline efficiency number of a launcher.
+    fig, (ax,) = figure("Payload fraction",
+                        "payload / liftoff mass; hatched = did not reach orbit")
+    for i, (color, (payload, rows, reached)) in enumerate(flights):
+        frac = 100 * payload * 1000 / rows[0]["mass"]
+        ax.bar(i, frac, color=color, width=0.6, edgecolor=SURFACE, linewidth=2, hatch=None if reached else "//")
+        ax.text(i, frac, f"{frac:.1f} %", ha="center", va="bottom", fontsize=9, color=INK)
+    ax.set_xticks(range(len(flights)), [label(p, r) for _, (p, _, r) in flights], color=INK_2)
+    ax.set_ylabel("Payload fraction (% of liftoff mass)", color=INK_2)
+    ax.grid(axis="x", visible=False)
+    save(fig, "Payload fraction.png")
+
+
+def run():
+    """Draws every rocket in ROCKETS that has flight data."""
+    global ROCKET, DATA, OUT
+    for rocket in ROCKETS:
+        ROCKET = rocket
+        DATA = HERE / "CSV data" / rocket["folder"] / "Flight data"
+        OUT = HERE / "CSV data" / rocket["folder"] / "Flight efficiency"
+        if any(DATA.glob(f"{rocket['name']} - * t payload*.csv")):
+            print("--", rocket["name"])
+            main()
 
 
 if __name__ == "__main__":
-    main()
+    run()
