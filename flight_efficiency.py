@@ -515,6 +515,32 @@ def main():
     save(fig, "Drag vs altitude.png")
 
 
+    # Speed against height: the flight path in the two numbers that make an
+    # orbit, height across and speed up the side. The climb runs up and to
+    # the right as the rocket gains both;
+    # a good ascent turns sideways early enough to build orbital speed
+    # (~7.4 km/s relative to the surface here) without lingering low in the
+    # thick air. After the parking orbit the transfer coast to 1,000 km
+    # runs to the right and DOWN: the rocket trades speed for height on the
+    # way up (energy is conserved on a coast), then the circularising burn
+    # at the top adds a little back. Whole flight; lines break at data gaps
+    # (broken()), so a warp jump isn't drawn as a straight line.
+    fig, (ax,) = figure("Height vs speed",
+                        "whole flight: the climb to the parking orbit, then the coast and burns up to 1,000 km; speed relative to the surface")
+    for color, (payload, rows, reached) in flights:
+        # A lost vehicle's last row is written with speed 0 where it was
+        # destroyed; leave that out, or the line would jump back to 0 km/s.
+        keep = [r for r in rows if r["velocity"] > 0 or r["time"] == 0]
+        ax.plot(*broken(keep, lambda r: r["height"] / 1000, lambda r: r["velocity"] / 1000), color=color, linewidth=2,
+                label=label(payload, reached), solid_capstyle="round")
+    ax.set_xlabel("Height (km)", color=INK_2)
+    ax.set_ylabel("Speed relative to the surface (km/s)", color=INK_2)
+    ax.set_xlim(0)
+    ax.set_ylim(0)
+    legend(ax, loc="lower right")
+    save(fig, "Height vs speed.png")
+
+
 def run():
     """Draws every rocket in ROCKETS that has flight data."""
     global ROCKET, DATA, OUT
