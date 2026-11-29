@@ -285,6 +285,60 @@ def legend(ax, **kw):
     ax.legend(frameon=False, fontsize=9, labelcolor=INK_2, title="Payload", title_fontsize=9, alignment="left", **kw)
 
 
+# US Standard Atmosphere 1976, exactly as the game's StandardAtmosphere.cs
+# (same layers and constants), for the air density - the CSV doesn't record
+# it. Per layer: base geopotential height (km), base temperature (K), lapse
+# rate (K/km), base pressure (Pa).
+ATM_BASE_KM = [0, 11, 20, 32, 47, 51, 71, 84.852]
+ATM_BASE_K = [288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65, 186.946]
+ATM_LAPSE = [-6.5, 0, 1.0, 2.8, 0, -2.8, -2.0, 0]
+ATM_BASE_PA = [101325, 22632.06, 5474.889, 868.0187, 110.9063, 66.93887, 3.956420, 0.3733836]
+
+
+def air_density(altitude_m):
+    """Air density (kg/m³) at an altitude. How, as in the game: the
+    geopotential height h = r0·z/(r0 + z) (gravity weakens with height);
+    the layer it falls in; temperature T = base + lapse × height into the
+    layer; pressure from hydrostatic balance - exponential in a layer of
+    constant temperature, a power law where it changes; then the ideal gas
+    law ρ = p / (R·T), R = 287.053 J/(kg·K)."""
+    km = max(0.0, altitude_m) / 1000
+    h = 6356.766 * km / (6356.766 + km)
+    layer = max(i for i, b in enumerate(ATM_BASE_KM) if h >= b)
+    dh = h - ATM_BASE_KM[layer]
+    t = ATM_BASE_K[layer] + ATM_LAPSE[layer] * dh
+    if ATM_LAPSE[layer] == 0:
+        p = ATM_BASE_PA[layer] * math.exp(-34.163195 * dh / ATM_BASE_K[layer])
+    else:
+        p = ATM_BASE_PA[layer] * (ATM_BASE_K[layer] / t) ** (34.163195 / ATM_LAPSE[layer])
+    return p / (287.053 * t)
+
+
+def climb(rows, top_m):
+    """The rows of the climb up to 'top_m' metres, stopping where a flight
+    falls back (50 km below its highest point so far - a parking orbit's
+    own ~10 km dip between its low and high points mustn't stop it), so a
+    failed flight's descent isn't drawn back across an altitude graph."""
+    keep, top = [], 0.0
+    for r in rows:
+        if r["height"] > top_m or r["height"] < top - 50_000:
+            break
+        top = max(top, r["height"]); keep.append(r)
+    return keep
+
+
+def altitude_ticks(ax, top_km=100):
+    """Altitude markers: labelled (with a grid line) every 10 km and a small
+    unlabelled tick every 5 km for an axis up to ~150 km; every 50 km and
+    10 km for a longer one (1,000 km - 10 km labels would be 100 of them).
+    matplotlib's automatic choice was every 20 km. MultipleLocator puts a
+    tick at every multiple of its step; the minor ones get no label."""
+    major, minor = (10, 5) if top_km <= 150 else (50, 10)
+    ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(major))
+    ax.xaxis.set_minor_locator(matplotlib.ticker.MultipleLocator(minor))
+    ax.tick_params(axis="x", which="minor", colors=INK_2, length=3)
+
+
 def lines(ax, flights, x, y, xs=1.0, ys=1.0, until=None):
     """One line per flight, coloured by its payload slot (named in the
     legend). until=None - ascent only (the ascent flag), else everything
@@ -510,6 +564,7 @@ def main():
     ax.set_xlabel("Altitude (km)", color=INK_2)
     ax.set_ylabel("Drag (kN)", color=INK_2)
     ax.set_xlim(0, 100)
+    altitude_ticks(ax)
     ax.set_ylim(0)
     legend(ax, loc="upper right")
     save(fig, "Drag vs altitude.png")
@@ -539,6 +594,100 @@ def main():
     ax.set_ylim(0)
     legend(ax, loc="lower right")
     save(fig, "Height vs speed.png")
+
+
+    # Drag loss, moment by moment: how fast the air is taking speed away at
+    # each altitude - the drag deceleration D/m (m/s each second), counted
+    # while the engines burn, as in the drag-loss total (module
+    # description). It rises from zero at the pad (no speed yet), peaks low
+    # in the climb where speed and thick air together are worst, and falls
+    # back to zero above ~60 km where there's almost no air. The area under
+    # each curve over time is that flight's total drag loss, given in the
+    # legend. Note D/m, not drag D: a heavy rocket feels the same force as
+    # a smaller deceleration, so this is what the drag costs in speed. The
+    # whole climb to the 1,000 km orbit (flat zero above ~90 km - no air),
+    # cut where a flight
+    # falls back (50 km below its highest point so far - a parking orbit's
+    # own ~10 km dip mustn't cut it), so a failed flight's descent isn't
+    # drawn back across the graph. Lines break at data gaps (broken()).
+    fig, (ax,) = figure("Drag loss vs altitude",
+                        "how fast the air takes speed away at each altitude, while the engines burn; the legend gives each flight's total")
+    for color, (payload, rows, reached) in flights:
+        keep = climb(rows, 1_010_000)
+        if not keep:
+            continue
+        rate = lambda r: r["drag"] / r["mass"] if r["a_T"] > POWERED else 0.0
+        ax.plot(*broken(keep, lambda r: r["height"] / 1000, rate), color=color, linewidth=2,
+                label=f"{label(payload, reached)}: {keep[-1]['loss_drag']:.0f} m/s in total", solid_capstyle="round")
+    ax.set_xlabel("Altitude (km)", color=INK_2)
+    ax.set_ylabel("Drag loss rate (m/s each second)", color=INK_2)
+    ax.set_xlim(0, 1000)
+    altitude_ticks(ax, 1000)
+    ax.set_ylim(0)
+    legend(ax, loc="upper right")
+    save(fig, "Drag loss.png")
+
+    # Companions to the drag-loss graph, on the same 0-1,000 km axis (named
+    # so they sort next to it): drag = ½ × air density × speed² × Cd × area,
+    # and these are the two things that change with altitude.
+    #  * Air density: the same for every flight (it depends only on the
+    #    height), so one line. It falls EXPONENTIALLY - by the same fraction
+    #    for every km climbed, roughly halving every 5.5 km low down
+    #    (ρ ≈ 1.225·e^(-h/8 km)) - drawn on an ordinary linear axis so the
+    #    curve's real shape shows: a steep drop near the ground levelling
+    #    off toward zero, never quite reaching it. Over 0-1,000 km that drop
+    #    is squeezed into the first ~40 km, so an inset zooms in on 0-100 km.
+    #    The values are the game's model (US Standard Atmosphere 1976 to
+    #    86 km, the same steady thinning above).
+    fig, (ax,) = figure("Air density vs altitude",
+                        "falls exponentially - roughly halving every 5.5 km; the inset zooms in on the first 100 km")
+    heights = [h * 1000.0 for h in range(0, 1001)]          # every km, 0-1,000 km
+    ax.plot([h / 1000 for h in heights], [air_density(h) for h in heights], color=SLOTS[0], linewidth=2)
+    ax.set_xlabel("Altitude (km)", color=INK_2)
+    ax.set_ylabel("Air density (kg/m³)", color=INK_2)
+    ax.set_xlim(0, 1000)
+    ax.set_ylim(0, 1.3)
+    altitude_ticks(ax, 1000)
+    # Inset: the first 100 km, same linear axes. inset_axes takes its box
+    # as fractions of the main plot (left, bottom, width, height).
+    inset = ax.inset_axes([.38, .3, .58, .62])
+    style(inset)
+    near = [h * 250.0 for h in range(0, 401)]               # every 0.25 km, 0-100 km
+    inset.plot([h / 1000 for h in near], [air_density(h) for h in near], color=SLOTS[0], linewidth=2)
+    inset.set_xlim(0, 100)
+    inset.set_ylim(0, 1.3)
+    altitude_ticks(inset)
+    # Mark where the air is down to a half, a tenth and a hundredth of
+    # sea level - equal steps of height give equal FRACTIONS: exponential.
+    for frac, word in ((.5, "half"), (.1, "a tenth"), (.01, "a hundredth")):
+        h = next(x for x in near if air_density(x) <= 1.225 * frac)
+        inset.plot(h / 1000, air_density(h), "o", markersize=6, color=SLOTS[0], markeredgecolor=SURFACE, markeredgewidth=1.5)
+        inset.annotate(f"{word} at {h / 1000:.0f} km", (h / 1000, air_density(h)), textcoords="offset points",
+                       xytext=(8, 4), fontsize=8, color=INK)
+    inset.set_title("first 100 km", loc="left", color=INK_2, fontsize=9)
+    save(fig, "Drag loss - air density.png")
+
+    #  * Speed: each flight's speed (relative to the surface - the speed
+    #    the air meets it at) as it climbs. Low down it's slow, so the thick
+    #    air costs little; by the time it's fast the air is thin. The peak
+    #    of the drag-loss graph is where the two cross over. Above the
+    #    ~200 km parking orbit the coast up to 1,000 km trades speed for
+    #    height, so the speed falls again.
+    fig, (ax,) = figure("Speed vs altitude",
+                        "speed relative to the surface - the speed the air meets the rocket at - through the climb")
+    for color, (payload, rows, reached) in flights:
+        keep = climb(rows, 1_010_000)
+        if not keep:
+            continue
+        ax.plot(*broken(keep, lambda r: r["height"] / 1000, lambda r: r["velocity"]), color=color, linewidth=2,
+                label=label(payload, reached), solid_capstyle="round")
+    ax.set_xlabel("Altitude (km)", color=INK_2)
+    ax.set_ylabel("Speed relative to the surface (m/s)", color=INK_2)
+    ax.set_xlim(0, 1000)
+    ax.set_ylim(0)
+    altitude_ticks(ax, 1000)
+    legend(ax, loc="lower right")   # the empty corner: the climb fills the left, the coast the top
+    save(fig, "Drag loss - velocity.png")
 
 
 def run():
